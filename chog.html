@@ -1219,21 +1219,8 @@ select.form-input { cursor:pointer; }
     <button class="icon-btn" data-close data-icon="x" data-icon-size="18" aria-label="Close panel"></button>
   </div>
   <div class="tool-panel-content">
-    <div class="overline">Download a backup</div>
-    <button class="btn btn-secondary btn-block" id="exportBtn" data-icon="download" data-icon-size="16">Download backup (.zip)</button>
-    <div class="data-help">Saves everything right now as a .zip file to wherever your browser puts downloads.</div>
-
-    <hr class="panel-sep">
-
-    <div class="overline">Load a file</div>
-    <button class="btn btn-secondary btn-block" id="importBtn" data-icon="upload" data-icon-size="16">Load from file…</button>
-    <input type="file" id="importFile" accept=".zip,.json,.jsonl" multiple style="display:none">
-    <div class="data-help">Bring in a .zip from another device. You'll be asked whether to <strong>merge</strong> it with what's here or <strong>replace</strong> everything.</div>
-
-    <hr class="panel-sep">
-
     <div class="overline">Auto-save</div>
-    <div class="data-help">Keeps one file on this device automatically up to date in the background — separate from the buttons above.</div>
+    <div class="data-help">Keeps one file on this device automatically up to date in the background — the main way to keep your data safe day to day.</div>
     <div class="autosave-card">
       <div class="as-status-row">
         <span class="as-dot" id="asPanelDot"></span>
@@ -1242,7 +1229,10 @@ select.form-input { cursor:pointer; }
       <div id="asFileLine" class="as-file-line"></div>
       <div id="asSavedLine" class="panel-empty"></div>
     </div>
-    <button class="btn btn-secondary btn-block" id="autosaveSetBtn" data-icon="clock" data-icon-size="16">Choose auto-save file…</button>
+    <button class="btn btn-primary btn-block" id="autosaveConnectBtn" data-icon="clock" data-icon-size="16">Connect to existing file…</button>
+    <button class="btn btn-ghost btn-block" id="autosaveCreateBtn" data-icon="clock" data-icon-size="16">Start a brand-new file…</button>
+    <button class="btn btn-primary btn-block" id="autosaveResumeBtn" style="display:none" data-icon="clock" data-icon-size="16">Resume auto-save</button>
+    <div class="data-help">Already have a data file (from an earlier export or a previous auto-save)? Use <strong>Connect to existing file</strong> — it only reads and asks before changing anything. <strong>Start a brand-new file</strong> is only for a genuinely fresh setup with no data yet.</div>
     <div class="form-group">
       <label class="form-label" for="autosaveInterval">Save every</label>
       <select id="autosaveInterval" class="form-input">
@@ -1256,6 +1246,19 @@ select.form-input { cursor:pointer; }
     <button class="btn btn-primary btn-block" id="autosaveNowBtn" style="display:none" data-icon="save" data-icon-size="16">Save now</button>
     <button class="btn btn-ghost btn-block" id="autosaveStopBtn" style="display:none">Forget auto-save file</button>
     <div class="data-help">Browsers only share the file's <em>name</em> with Chog, not its folder path — that's a browser security rule, not a bug. Save it somewhere you'll remember.</div>
+
+    <hr class="panel-sep">
+
+    <div class="overline">Download a backup</div>
+    <button class="btn btn-secondary btn-block" id="exportBtn" data-icon="download" data-icon-size="16">Download backup (.zip)</button>
+    <div class="data-help">A separate one-off copy, in case anything ever happens to the auto-save file. Saves right now to wherever your browser puts downloads.</div>
+
+    <hr class="panel-sep">
+
+    <div class="overline">Load a file</div>
+    <button class="btn btn-secondary btn-block" id="importBtn" data-icon="upload" data-icon-size="16">Load from file…</button>
+    <input type="file" id="importFile" accept=".zip,.json,.jsonl" multiple style="display:none">
+    <div class="data-help">For the occasional one-off: bringing in a .zip from another device. You'll be asked whether to <strong>merge</strong> it with what's here or <strong>replace</strong> everything.</div>
 
     <hr class="panel-sep">
     <div class="overline">Appearance</div>
@@ -1668,10 +1671,19 @@ function entryDurationMs(e){
 }
 
 function inlineHl(t){
-  let h = esc(t);
-  h = h.replace(/#([\w-]+)/g,'<span class="tag-hl" data-tag="$1" role="button" tabindex="0">#$1</span>');
-  h = h.replace(/@([\w-]+)/g,'<span class="mention-hl" data-m="$1" role="button" tabindex="0">@$1</span>');
-  return h;
+  const raw=String(t);
+  let out='', last=0, m;
+  const re=/[#@]([\w-]+)/g;
+  while((m=re.exec(raw))!==null){
+    out+=esc(raw.slice(last,m.index));
+    const name=esc(m[1]);
+    out += m[0][0]==='#'
+      ? `<span class="tag-hl" data-tag="${name}" role="button" tabindex="0">#${name}</span>`
+      : `<span class="mention-hl" data-m="${name}" role="button" tabindex="0">@${name}</span>`;
+    last=re.lastIndex;
+  }
+  out+=esc(raw.slice(last));
+  return out;
 }
 function highlightText(t){
   return String(t).split('\n').map(line=>{
@@ -3289,7 +3301,26 @@ function applyImportMerge(){
 let autosaveHandle=null;
 let autosaveDirty=false;
 let lastFileSave=0;
+let autosaveBlocked=null; /* set to a reason string when a write was refused to protect existing data */
 const AUTOSAVE_SUPPORTED = typeof window.showSaveFilePicker==='function';
+
+/* how many entries live in a {channels} tree — used to sanity-check writes */
+function countEntries(channels){
+  let n=0;
+  Object.values(channels||{}).forEach(ch=>Object.values(ch.rooms||{}).forEach(room=>{ n += (room.entries||[]).length; }));
+  return n;
+}
+/* Guards the classic silent-data-loss failure mode: browser storage gets cleared
+   (cache eviction, a hard refresh under aggressive privacy settings, etc.), Chog
+   reopens with blank local state, and an unattended auto-save then overwrites a
+   perfectly good file with that blank state. Never let a background/unconfirmed
+   write replace a file that has real entries with one that has far fewer. */
+function shouldBlockAutosave(existingCount, newCount){
+  if(existingCount<=0) return {block:false};
+  if(newCount===0) return {block:true, reason:`the file currently has ${existingCount} entries, but Chog's local data is empty`};
+  if(newCount < existingCount*0.5) return {block:true, reason:`the file currently has ${existingCount} entries, but Chog's local data only has ${newCount}`};
+  return {block:false};
+}
 
 function idbPut(record){
   try{
@@ -3317,17 +3348,55 @@ async function autosavePermission(){
   try{ return await autosaveHandle.queryPermission({mode:'readwrite'}); }
   catch(e){ return 'denied'; }
 }
-async function autosaveWrite(silent){
+/* reads and parses whatever is currently on disk at the auto-save location, without
+   writing anything. Returns null if the file is empty, missing, or unreadable —
+   treated as "nothing to protect", e.g. the very first save to a brand-new file. */
+async function readAutosaveFilePayload(){
+  if(!autosaveHandle) return null;
+  try{
+    const file=await autosaveHandle.getFile();
+    if(file.size===0) return null;
+    const contents=await parseZip(await file.arrayBuffer());
+    let jsonl=null, meta=null;
+    for(const [name,text] of Object.entries(contents)){
+      if(name.endsWith('.jsonl')) jsonl=text;
+      else if(name.endsWith('.json')) meta=text;
+    }
+    if(jsonl===null && meta===null) return null;
+    return parseImportPayload(jsonl, meta);
+  }catch(err){
+    return null;
+  }
+}
+async function autosaveWrite(silent, force){
   if(!autosaveHandle) return;
   try{
+    if(!force){
+      const existing=await readAutosaveFilePayload();
+      const existingCount = existing ? countEntries(existing.channels) : 0;
+      const newCount = countEntries(S.channels);
+      const guard=shouldBlockAutosave(existingCount, newCount);
+      if(guard.block){
+        autosaveBlocked=guard.reason;
+        if(!silent){
+          updateAutosaveStatus();
+          confirmAction('Data mismatch — not saving automatically',
+            `Refused to auto-save: ${guard.reason}. This usually means your browser storage was reset. Overwrite the file anyway, or cancel and use Import to bring the file's data back into Chog first.`,
+            ()=>{ autosaveWrite(false, true); });
+        }
+        updateAutosaveStatus();
+        return;
+      }
+    }
+    autosaveBlocked=null;
     const w=await autosaveHandle.createWritable();
     await w.write(buildExportBlob());
     await w.close();
     lastFileSave=Date.now();
     autosaveDirty=false;
-    if(!silent) toast('Auto-saved to '+autosaveHandle.name);
+    if(!silent) toast('Saved to '+autosaveHandle.name);
   }catch(err){
-    if(!silent) toast('Auto-save failed: '+err.message);
+    if(!silent) toast('Save failed: '+err.message);
   }
   updateAutosaveStatus();
 }
@@ -3346,7 +3415,9 @@ function agoStr(t){
 }
 async function updateAutosaveStatus(){
   const status=document.getElementById('autosaveStatus');
-  const setBtn=document.getElementById('autosaveSetBtn');
+  const connectBtn=document.getElementById('autosaveConnectBtn');
+  const createBtn=document.getElementById('autosaveCreateBtn');
+  const resumeBtn=document.getElementById('autosaveResumeBtn');
   const stopBtn=document.getElementById('autosaveStopBtn');
   const nowBtn=document.getElementById('autosaveNowBtn');
   const panelDot=document.getElementById('asPanelDot');
@@ -3362,36 +3433,42 @@ async function updateAutosaveStatus(){
   };
   if(!AUTOSAVE_SUPPORTED){
     status.textContent='Not supported in this browser — needs Chrome or Edge.';
-    setBtn.style.display='none'; stopBtn.style.display='none'; nowBtn.style.display='none';
+    connectBtn.style.display='none'; createBtn.style.display='none'; resumeBtn.style.display='none';
+    stopBtn.style.display='none'; nowBtn.style.display='none';
     fileLine.textContent=''; savedLine.textContent='';
     setState('off','Not supported here');
     return;
   }
   if(!autosaveHandle){
-    status.textContent='No file chosen — pick one and Chog keeps it up to date in the background.';
-    setBtn.textContent='Choose auto-save file…';
+    status.textContent='No file connected yet.';
+    connectBtn.style.display='inline-flex'; createBtn.style.display='inline-flex'; resumeBtn.style.display='none';
     stopBtn.style.display='none'; nowBtn.style.display='none';
     fileLine.textContent=''; savedLine.textContent='';
     setState('off','No file chosen');
     return;
   }
-  stopBtn.style.display='inline-flex';
   fileLine.textContent='File: '+autosaveHandle.name;
   const perm=await autosavePermission();
   if(perm!=='granted'){
     status.textContent=`Permission needed to write ${autosaveHandle.name} — click Resume.`;
-    setBtn.textContent='Resume auto-save';
+    connectBtn.style.display='inline-flex'; createBtn.style.display='inline-flex'; resumeBtn.style.display='inline-flex';
+    stopBtn.style.display='inline-flex'; nowBtn.style.display='none';
     savedLine.textContent='Last saved '+agoStr(lastFileSave);
-    nowBtn.style.display='none';
     setState('attention','Needs permission');
     return;
   }
-  setBtn.textContent='Change auto-save file…';
+  connectBtn.style.display='inline-flex'; createBtn.style.display='inline-flex'; resumeBtn.style.display='none';
+  connectBtn.textContent='Connect to a different file…';
+  createBtn.textContent='Start a brand-new file…';
+  stopBtn.style.display='inline-flex';
   nowBtn.style.display='inline-flex';
   nowBtn.textContent = autosaveDirty ? 'Save now — changes pending' : 'Save now';
-  nowBtn.classList.toggle('btn-primary', autosaveDirty);
-  nowBtn.classList.toggle('btn-secondary', !autosaveDirty);
-  if(S.settings.autosaveMins){
+  nowBtn.classList.toggle('btn-primary', autosaveDirty || !!autosaveBlocked);
+  nowBtn.classList.toggle('btn-secondary', !autosaveDirty && !autosaveBlocked);
+  if(autosaveBlocked){
+    status.textContent=`Not saving automatically: ${autosaveBlocked}. Click Save now to review.`;
+    setState('attention','Save blocked — data mismatch');
+  } else if(S.settings.autosaveMins){
     status.textContent=`Saving every ${S.settings.autosaveMins} minutes${autosaveDirty?' · changes pending':''}`;
     setState('saving', `Saving every ${S.settings.autosaveMins}m`);
   } else {
@@ -3400,27 +3477,88 @@ async function updateAutosaveStatus(){
   }
   savedLine.textContent='Last saved '+agoStr(lastFileSave);
 }
-async function chooseAutosaveFile(){
-  if(!AUTOSAVE_SUPPORTED) return;
-  /* resume path: handle exists but needs permission */
-  if(autosaveHandle && await autosavePermission()!=='granted'){
-    try{
-      const p=await autosaveHandle.requestPermission({mode:'readwrite'});
-      if(p==='granted'){ await autosaveWrite(true); toast('Auto-save resumed'); return; }
-    }catch(e){}
-  }
+/* resume: handle already remembered, permission just needs re-granting after a browser
+   restart. No file picker involved at all — just a permission re-request on the SAME
+   handle, so there's no "replace this file?" risk of any kind. */
+async function resumeAutosavePermission(){
+  if(!AUTOSAVE_SUPPORTED || !autosaveHandle) return;
   try{
-    const h=await window.showSaveFilePicker({
+    const p=await autosaveHandle.requestPermission({mode:'readwrite'});
+    if(p==='granted') toast('Auto-save resumed');
+  }catch(e){}
+  updateAutosaveStatus();
+}
+/* connect to a file that ALREADY has data — e.g. reconnecting on a new/fresh browser to
+   the auto-save file from another session. Uses showOpenFilePicker deliberately: it's a
+   pure "pick a file to read" dialog with no OS-level replace/overwrite semantics, unlike
+   showSaveFilePicker. This is the fix for the exact failure this function is named after:
+   showSaveFilePicker's native "this file exists — replace it?" flow could clear a real
+   data file the moment it was selected, before any in-app guard ever got a chance to run.
+   Never writes on its own — only ever reads, checks, and optionally offers a merge. */
+async function connectExistingAutosaveFile(){
+  if(!AUTOSAVE_SUPPORTED) return;
+  let h;
+  try{
+    const handles=await window.showOpenFilePicker({
+      types:[{description:'Chog data (zip)', accept:{'application/zip':['.zip']}}],
+      multiple:false
+    });
+    h=handles[0];
+  }catch(err){ return; /* user cancelled */ }
+  try{
+    const perm=await h.requestPermission({mode:'readwrite'});
+    if(perm!=='granted'){ toast('Write permission was not granted'); return; }
+  }catch(e){ toast('Could not get write permission for that file'); return; }
+
+  autosaveHandle=h;
+  idbPut({id:'autosaveHandle', handle:h});
+
+  const existing=await readAutosaveFilePayload();
+  const existingCount = existing ? countEntries(existing.channels) : 0;
+  const localCount = countEntries(S.channels);
+  if(existing && shouldBlockAutosave(existingCount, localCount).block){
+    confirmAction('Load this file\'s data?',
+      `This file has ${existingCount} entries, but Chog's current local data only has ${localCount}. Merge the file's data in now, before auto-save has a chance to touch it?`,
+      ()=>{
+        const merged=mergeStates({channels:S.channels, tags:S.tags, contacts:S.contacts}, existing);
+        S.channels=merged.channels; S.tags=merged.tags; S.contacts=merged.contacts;
+        migrateState(); resetChatView(); renderAll(); saveState();
+        toast('Loaded from file');
+        updateAutosaveStatus();
+      });
+  } else {
+    toast(existingCount>0 ? 'Connected to '+h.name : 'Connected to '+h.name+' (empty)');
+  }
+  updateAutosaveStatus();
+}
+/* create a genuinely NEW auto-save file. showSaveFilePicker is the correct tool here —
+   this is the one case that's actually "save as/create". Still guarded in case an existing
+   file with real data gets picked by mistake, so a wrong click here can't silently destroy
+   anything either. */
+async function createNewAutosaveFile(){
+  if(!AUTOSAVE_SUPPORTED) return;
+  let h;
+  try{
+    h=await window.showSaveFilePicker({
       suggestedName:'chog-autosave.zip',
       types:[{description:'Chog data (zip)', accept:{'application/zip':['.zip']}}]
     });
-    autosaveHandle=h;
-    idbPut({id:'autosaveHandle', handle:h});
-    await autosaveWrite(true);
-    toast('Auto-saving to '+h.name);
-  }catch(err){
-    /* user cancelled the picker: not an error */
+  }catch(err){ return; /* user cancelled */ }
+  autosaveHandle=h;
+  idbPut({id:'autosaveHandle', handle:h});
+
+  const existing=await readAutosaveFilePayload();
+  const existingCount = existing ? countEntries(existing.channels) : 0;
+  const localCount = countEntries(S.channels);
+  if(existing && shouldBlockAutosave(existingCount, localCount).block){
+    confirmAction('That file already has data',
+      `This file already has ${existingCount} entries, but this was meant for a brand-new setup. If this is actually your existing data, cancel and use "Connect to existing file" instead so nothing gets overwritten.`,
+      ()=>{ autosaveWrite(true); updateAutosaveStatus(); });
+    updateAutosaveStatus();
+    return;
   }
+  await autosaveWrite(true);
+  toast('Created auto-save file: '+h.name);
   updateAutosaveStatus();
 }
 async function loadAutosaveHandle(){
@@ -3821,7 +3959,9 @@ async function init(){
   };
   document.getElementById('fImportMerge').onclick=applyImportMerge;
 
-  document.getElementById('autosaveSetBtn').onclick=chooseAutosaveFile;
+  document.getElementById('autosaveConnectBtn').onclick=connectExistingAutosaveFile;
+  document.getElementById('autosaveCreateBtn').onclick=createNewAutosaveFile;
+  document.getElementById('autosaveResumeBtn').onclick=resumeAutosavePermission;
   document.getElementById('autosaveNowBtn').onclick=()=>autosaveWrite(false);
   document.getElementById('autosaveStopBtn').onclick=()=>{
     confirmAction('Forget auto-save file','Chog stops writing to it. The file itself is untouched.',()=>{
